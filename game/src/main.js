@@ -1,0 +1,283 @@
+// Tumbleworks main — wires the engine, the renderer, the input and the DOM
+// UI together and runs the game loop. The state object is the one place the
+// whole game reads from; the screenshot script reaches it through
+// window.__tumble.
+
+import { CONFIG } from './config.js';
+import { World, Point } from './engine.js';
+import { spawnCart, spawnTargetTower } from './materials.js';
+import { createChallenges, updateChallenges } from './challenges.js';
+import { createRenderer } from './render.js';
+import { createAudio } from './audio.js';
+import { createInput, TOOLS } from './input.js';
+import { SCENES } from './scenes.js';
+
+const canvas = document.getElementById('game');
+const toolbar = document.getElementById('toolbar');
+const challengeList = document.getElementById('challenges');
+const starsEl = document.getElementById('stars');
+const hintEl = document.getElementById('hint');
+const bannerState = { banner: null };
+
+const world = new World(CONFIG);
+const audio = createAudio();
+const renderer = createRenderer(canvas);
+
+const state = {
+  config: CONFIG,
+  world,
+  audio,
+  shapes: new Map(),          // group id -> shape (box/ball/wheel/beam/...)
+  tool: 'beam',
+  preview: null,
+  banner: null,
+  cart: null,
+  cartTesting: false,
+  cartTimer: 0,
+  targetTower: null,
+  targetGroup: -1,
+  towerHold: 0,
+  bombs: [],
+  challenges: createChallenges(CONFIG),
+  paused: false,
+  gravityMode: 0,             // 0 normal, 1 low, 2 zero, 3 reverse
+  wind: 0,
+  ...bannerState,
+};
+
+world.onBreak = (c, x, y) => audio.snap(Math.min(1.4, 0.5 + c.strain));
+world.onImpact = (x, y, strength) => {
+  audio.thud(strength / 500);
+  if (strength > 420) world.spawnDebris(x, y, 'dust', 3);
+};
+
+// ---- the yard's permanent furniture: the knockdown target on the right ----
+function placeTargetTower() {
+  state.targetTower = spawnTargetTower(world, 1330, 760);
+  state.targetGroup = state.targetTower.boxes[0].group; // only used to exclude it from the tower challenge's top scan loosely
+  for (const b of state.targetTower.boxes) state.shapes.set(b.group, b);
+}
+placeTargetTower();
+
+// ---- anchor pegs at the pit edges: pinned points a beam endpoint snaps
+// to, so a player-built bridge can hang from the yards. Two per side: one
+// at ground level, one on a post top (the truss's top chord ends there).
+function placeAnchors() {
+  state.anchors = [];
+  for (const [x, y] of [[620, 770], [612, 700], [980, 770], [988, 700]]) {
+    const p = new Point(x, y, 6, 1, true);
+    p.ghost = true;
+    world.addPoint(p);
+    state.anchors.push(p);
+  }
+}
+placeAnchors();
+
+// ---- toolbar ----
+function buildToolbar() {
+  for (const tool of TOOLS) {
+    const btn = document.createElement('button');
+    btn.className = 'tool';
+    btn.dataset.tool = tool.id;
+    btn.innerHTML = `<b>${tool.label}</b><span>${tool.key}</span>`;
+    btn.title = `${tool.label} — ${tool.hint}`;
+    btn.addEventListener('click', () => setTool(tool.id));
+    toolbar.appendChild(btn);
+  }
+  setTool('beam');
+}
+
+function setTool(id) {
+  state.tool = id;
+  for (const btn of toolbar.querySelectorAll('.tool')) {
+    btn.classList.toggle('active', btn.dataset.tool === id);
+  }
+  const tool = TOOLS.find((t) => t.id === id);
+  hintEl.textContent = tool ? tool.hint : '';
+}
+state.setTool = setTool;
+
+// ---- challenges panel ----
+function renderChallenges() {
+  challengeList.innerHTML = '';
+  for (const c of state.challenges.list) {
+    const div = document.createElement('div');
+    div.className = 'challenge' + (c.done ? ' done' : '');
+    div.innerHTML = `
+      <div class="challenge-title">${c.done ? '★ ' : ''}${c.title}</div>
+      <div class="challenge-hint">${c.hint}</div>
+      <div class="progress"><i style="width:${Math.round(c.progress * 100)}%"></i></div>`;
+    challengeList.appendChild(div);
+  }
+  starsEl.textContent = `★ ${state.challenges.stars}`;
+}
+
+// ---- buttons ----
+function wireButtons() {
+  const $ = (id) => document.getElementById(id);
+  $('btn-test').addEventListener('click', () => state.testCart());
+  $('btn-pause').addEventListener('click', () => state.togglePause());
+  $('btn-clear').addEventListener('click', () => state.clearPlayerBuilds());
+  $('btn-gravity').addEventListener('click', () => state.cycleGravity());
+  $('btn-sound').addEventListener('click', (ev) => {
+    const on = audio.toggle();
+    ev.currentTarget.textContent = on ? '🔊 Sound' : '🔇 Muted';
+  });
+  $('btn-help').addEventListener('click', () => {
+    document.getElementById('help').classList.toggle('open');
+  });
+  document.querySelectorAll('.wind-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.wind = Number(btn.dataset.wind);
+      document.querySelectorAll('.wind-btn').forEach((b) => b.classList.toggle('active', b === btn));
+    });
+  });
+}
+
+state.togglePause = () => {
+  state.paused = !state.paused;
+  world.paused = state.paused;
+  document.getElementById('btn-pause').textContent = state.paused ? '▶ Resume' : '⏸ Pause';
+};
+
+state.cycleGravity = () => {
+  const modes = [
+    { scale: 1, label: 'Gravity: Normal' },
+    { scale: 0.35, label: 'Gravity: Low' },
+    { scale: 0, label: 'Gravity: Zero-G' },
+    { scale: -1, label: 'Gravity: Reverse!' },
+  ];
+  state.gravityMode = (state.gravityMode + 1) % modes.length;
+  const m = modes[state.gravityMode];
+  world.gravityScale = m.scale;
+  document.getElementById('btn-gravity').textContent = '🌍 ' + m.label;
+  state.banner = { text: m.label, at: performance.now() };
+  audio.click();
+};
+
+state.clearPlayerBuilds = () => {
+  // everything the player built, plus balls and the cart — the target tower stays
+  const keep = new Set();
+  for (const b of state.targetTower.boxes) keep.add(b.group);
+  for (const [g, shape] of [...state.shapes]) {
+    if (!keep.has(g)) {
+      world.removeGroup(g);
+      state.shapes.delete(g);
+    }
+  }
+  if (state.cart) { world.removeGroup(state.cart.group); state.shapes.delete(state.cart.group); state.cart = null; }
+  state.cartTesting = false;
+  state.bombs = [];
+  audio.click();
+};
+
+state.testCart = () => {
+  if (state.cart) {
+    world.removeGroup(state.cart.group);
+    state.shapes.delete(state.cart.group);
+  }
+  const cart = spawnCart(world, 150, 700);
+  state.shapes.set(cart.group, cart);
+  state.cart = cart;
+  state.cartTesting = true;
+  state.cartTimer = 0;
+  audio.pop();
+};
+
+// ---- bombs ----
+function updateBombs(dt) {
+  for (const b of state.bombs) b.t -= dt;
+  const due = state.bombs.filter((b) => b.t <= 0);
+  state.bombs = state.bombs.filter((b) => b.t > 0);
+  for (const b of due) {
+    world.explode(b.x, b.y);
+    audio.boom();
+    state.banner = { text: '💥 BOOM!', at: performance.now() };
+  }
+}
+
+function drawBombs(ctx) {
+  // drawn on top of the canvas by the renderer's transform: reuse it here
+  const dpr = window.devicePixelRatio || 1;
+  const scale = canvas.width / 1600 / dpr;
+  ctx.setTransform(dpr * scale, 0, 0, dpr * scale, 0, 0);
+  for (const b of state.bombs) {
+    const r = 14 + (1 - b.t) * 10;
+    ctx.fillStyle = '#222';
+    ctx.beginPath(); ctx.arc(b.x, b.y, 13, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = '#ff5c5c';
+    ctx.font = 'bold 13px system-ui, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText(b.t.toFixed(1), b.x, b.y - 20);
+    ctx.strokeStyle = 'rgba(255,92,92,0.8)';
+    ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.arc(b.x, b.y, r, 0, Math.PI * 2); ctx.stroke();
+  }
+}
+
+// ---- game loop ----
+let last = performance.now();
+let challengeTick = 0;
+
+function frame(now) {
+  const dt = Math.min(1 / 30, Math.max(0.001, (now - last) / 1000));
+  last = now;
+  if (!state.paused) {
+    world.step(dt);
+    updateBombs(dt);
+    // drive the cart while it is testing
+    if (state.cartTesting && state.cart) {
+      state.cartTimer += dt;
+      state.cart.drive(world, dt, CONFIG.cart.driveForce, CONFIG.cart.maxSpeed);
+      const c = state.cart.centre();
+      if (c.y > 850 || state.cartTimer > 14) {
+        // fell in the pit or ran out of time: park it, player can retest
+        state.cartTesting = false;
+      }
+    }
+    challengeTick += dt;
+    if (challengeTick > 0.25) {
+      challengeTick = 0;
+      const won = updateChallenges(state.challenges, state, 0.25);
+      for (const id of won) {
+        const c = state.challenges.byId(id);
+        state.banner = { text: `★ ${c.title} — complete! +3 stars`, at: performance.now() };
+        audio.win();
+      }
+      renderChallenges();
+    }
+  }
+  renderer.draw(state);
+  drawBombs(canvas.getContext('2d'));
+  requestAnimationFrame(frame);
+}
+
+// ---- boot ----
+buildToolbar();
+wireButtons();
+renderChallenges();
+createInput(state, canvas);
+renderer.resizeToFit();
+window.addEventListener('resize', renderer.resizeToFit);
+
+// Demo scenes for screenshots (?shot=cover|bridge|tower|yard). The scene is
+// built from the same factory functions the player uses, then the physics
+// runs; the shot script waits for scene.waitSeconds (or its `until` test).
+const params = new URLSearchParams(location.search);
+const shot = params.get('shot');
+let sceneInfo = null;
+if (shot && SCENES[shot]) {
+  sceneInfo = SCENES[shot](state);
+  renderChallenges();
+}
+
+// Exposed for the screenshot/playtest script only.
+window.__tumble = {
+  state,
+  scene: sceneInfo,
+  cartX: () => (state.cart ? state.cart.centre().x : null),
+  counts: () => ({ points: world.points.length, constraints: world.constraints.length }),
+  ready: true,
+};
+
+requestAnimationFrame(frame);
