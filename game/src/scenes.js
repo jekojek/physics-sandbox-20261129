@@ -74,7 +74,12 @@ export const SCENES = {
     buildBridge(state);
     // No leaning tower here: at 240 it stood in front of the cart and
     // the cart's wheel perched on its corner and never moved.
-    register(state, spawnBall(state.world, 1080, 500, 16));
+    // The spare ball sits far right at 1450, past the target tower
+    // (1278-1382) and well clear of the cart, which stops at the
+    // FINISH flag at 1150. At 1080 it landed right in the cart's
+    // lane and the cart spent the whole timer shoving it instead
+    // of crossing the line.
+    register(state, spawnBall(state.world, 1450, 500, 16));
     state.testCart();
     return { waitSeconds: 3.4, until: () => state.cart && state.cart.centre().x > 720 && state.cart.centre().x < 980 };
   },
