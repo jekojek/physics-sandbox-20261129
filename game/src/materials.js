@@ -31,10 +31,6 @@ export function nearestJoint(world, x, y, maxDist = 28) {
   return best;
 }
 
-function endpoint(world, x, y, radius, mass, group) {
-  return nearestJoint(world, x, y) ?? pin(world, x, y, radius, mass, group);
-}
-
 // A wooden crate: 4 corners + edge sticks + both diagonals (rigid-ish).
 // There is deliberately NO centre point: an earlier centre point (radius
 // 18-26) acted as a pendulum inside the box and tore stacked towers apart
@@ -53,16 +49,16 @@ export function spawnBox(world, cx, cy, size = 52, material = 'wood') {
   // never with another crate's edges: a corner 2 px from a neighbour's
   // edge would otherwise be shoved sideways every pass. Their circle
   // radius is 1, so stacked crates touch without shoving each other.
-  // Top/bottom flags are for the stacking contact (see collideCircles):
-  // a stack is always a bottom corner resting on a top corner, and the
-  // two corners coincide, so "which is above" cannot be read off y.
+  // Each corner keeps a link to its box's four corners, so the engine
+  // can read which corner is on top from the box's current geometry
+  // instead of a flag frozen at spawn time (a tumbled crate's "top"
+  // corners are no longer on top).
   for (let i = 0; i < corners.length; i++) {
     const p = corners[i];
     p.beamCollide = true;
     p.collideRadius = 1;
     p.crateCorner = true;
-    p.isTopCorner = i < 2;
-    p.isBottomCorner = i >= 2;
+    p.boxCorners = corners;
   }
   const edges = [[0, 1], [1, 2], [2, 3], [3, 0], [0, 2], [1, 3]];
   for (const [i, j] of edges) {
@@ -87,30 +83,47 @@ export function spawnWheel(world, x, y, radius = 22) {
   return { group: g, points: [p], kind: 'wheel', radius };
 }
 
+// Work out both ends of a dragged piece BEFORE creating any point:
+// each end either reuses a joint within snap range (28 px) or becomes
+// a new point. If both ends would land on the same point, the piece is
+// degenerate — report that without creating anything, so a short drag
+// cannot leak a point no shape owns (Clear only walks registered
+// shapes, so a leaked point would haunt the yard forever).
+function resolveEnds(world, x1, y1, x2, y2, radius, mass, group) {
+  const ja = nearestJoint(world, x1, y1);
+  const jb = nearestJoint(world, x2, y2);
+  if (ja && ja === jb) return null;
+  // Both ends fresh, closer together than the snap range: the second
+  // end would snap back onto the first end's new point.
+  if (!ja && !jb && Math.hypot(x2 - x1, y2 - y1) < 28) return null;
+  return {
+    a: ja ?? pin(world, x1, y1, radius, mass, group),
+    b: jb ?? pin(world, x2, y2, radius, mass, group),
+  };
+}
+
 // A plank/beam between two dragged endpoints. Endpoints snap to a nearby
 // joint (within 28 px), so beams join into structures.
 export function spawnBeam(world, x1, y1, x2, y2, material = 'wood') {
   const g = world.newGroup();
-  const a = endpoint(world, x1, y1, 5, 0.8, g);
-  const b = endpoint(world, x2, y2, 5, 0.8, g);
-  if (a === b) return { group: g, points: [a, b], kind: 'beam', material, degenerate: true };
-  link(world, a, b, material, g);
-  return { group: g, points: [a, b], kind: 'beam', material };
+  const ends = resolveEnds(world, x1, y1, x2, y2, 5, 0.8, g);
+  if (!ends) return { group: g, points: [], kind: 'beam', material, degenerate: true };
+  link(world, ends.a, ends.b, material, g);
+  return { group: g, points: [ends.a, ends.b], kind: 'beam', material };
 }
 
 // A rope: a chain of small points, floppy (only pulls, never pushes).
 // Its ends snap to nearby joints, so a rope can hang from a beam.
 export function spawnRope(world, x1, y1, x2, y2, segments = 8) {
   const g = world.newGroup();
-  const pts = [];
-  const first = endpoint(world, x1, y1, 3, 0.25, g);
-  const last = endpoint(world, x2, y2, 3, 0.25, g);
-  pts.push(first);
+  const ends = resolveEnds(world, x1, y1, x2, y2, 3, 0.25, g);
+  if (!ends) return { group: g, points: [], kind: 'rope', degenerate: true };
+  const pts = [ends.a];
   for (let i = 1; i < segments; i++) {
     const t = i / segments;
     pts.push(pin(world, x1 + (x2 - x1) * t, y1 + (y2 - y1) * t, 3, 0.25, g));
   }
-  pts.push(last);
+  pts.push(ends.b);
   for (let i = 0; i < segments; i++) link(world, pts[i], pts[i + 1], 'rope', g);
   return { group: g, points: pts, kind: 'rope' };
 }
@@ -118,11 +131,10 @@ export function spawnRope(world, x1, y1, x2, y2, segments = 8) {
 // A spring: two ends joined by a soft, stretchy constraint.
 export function spawnSpring(world, x1, y1, x2, y2) {
   const g = world.newGroup();
-  const a = endpoint(world, x1, y1, 6, 0.9, g);
-  const b = endpoint(world, x2, y2, 6, 0.9, g);
-  if (a === b) return { group: g, points: [a, b], kind: 'spring', degenerate: true };
-  link(world, a, b, 'spring', g);
-  return { group: g, points: [a, b], kind: 'spring' };
+  const ends = resolveEnds(world, x1, y1, x2, y2, 6, 0.9, g);
+  if (!ends) return { group: g, points: [], kind: 'spring', degenerate: true };
+  link(world, ends.a, ends.b, 'spring', g);
+  return { group: g, points: [ends.a, ends.b], kind: 'spring' };
 }
 
 // The test cart: a chassis box on two driven wheels. drive() pushes the
@@ -149,14 +161,17 @@ export function spawnCart(world, x, y) {
   return {
     group: g, points: pts, kind: 'cart',
     wheels: [wheelL, wheelR], spin: 0,
-    drive(world, dt, force, maxSpeed) {
-      // dt-scaled: drive() runs once per rendered frame, and headless
-      // browsers can run frames far faster than 60 fps, so an unscaled
-      // force would make the cart 5x faster there than on a real screen.
-      const scale = dt * 60;
+    driveStep(h, force, maxSpeed) {
+      // Called once per physics substep with that substep's own
+      // duration. The push is an acceleration (px/s^2), so the velocity
+      // it adds in one substep is force * invMass * h, applied
+      // verlet-style by shifting the wheel's previous position. No
+      // frame-rate factor: the same h lands the same push at 30 fps and
+      // at 120 fps, and the speed check reads the substep's velocity,
+      // not a substep's displacement divided by a whole frame.
       for (const w of this.wheels) {
-        const v = w.velocity(dt);
-        if (v.x < maxSpeed) w.addForce(force * scale, 0);
+        const v = w.velocity(h);
+        if (v.x < maxSpeed) w.px -= force * w.invMass * h * h;
       }
     },
     centre() {
@@ -166,10 +181,10 @@ export function spawnCart(world, x, y) {
 }
 
 // The knockdown target: a pre-built tower of crates with a star on top.
-// Boxes are spaced EXACTLY one box apart (52 px): an upper box's bottom
-// corners then sit exactly on the lower boxes' top corners, which is what
-// holds the pyramid up — with a 2 px gap the corners hover 25 px from any
-// support and the whole tower sinks and spreads across the yard.
+// Rows are staggered half a box (52 px): an upper box's bottom corners
+// sit 26 px sideways from the lower boxes' top corners, so each upper
+// box straddles the seam between two boxes below it and rests on their
+// top EDGES (the edge contact in collideBeams), not corner-on-corner.
 export function spawnTargetTower(world, baseX, baseY) {
   const boxes = [];
   const s = 52;

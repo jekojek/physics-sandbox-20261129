@@ -14,7 +14,7 @@
 // If game/ or screenshots/ is missing beside this file, it prints a clear
 // message and exits 2 instead of writing a half entry.
 
-import { cpSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { closeSync, lstatSync, openSync, readdirSync, readSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -43,6 +43,14 @@ if (!existsSync(shotsDir)) {
 }
 
 mkdirSync(out, { recursive: true });
+// Replace the entry-owned output directories before copying: cpSync
+// merges with what is already there, so a source file deleted since
+// the last run would otherwise survive in a reused output directory
+// and enter the next dossier. The old dossier goes too — a failed new
+// build must not leave a stale one behind to be mistaken for fresh.
+rmSync(join(out, 'game'), { recursive: true, force: true });
+rmSync(join(out, 'screenshots'), { recursive: true, force: true });
+rmSync(join(out, 'dossier.json'), { force: true });
 cpSync(gameDir, join(out, 'game'), { recursive: true });
 mkdirSync(join(out, 'screenshots'), { recursive: true });
 cpSync(shotsDir, join(out, 'screenshots'), { recursive: true });

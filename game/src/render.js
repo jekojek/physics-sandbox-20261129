@@ -214,7 +214,9 @@ export function createRenderer(canvas) {
     const world = state.world;
     const drawnGroups = new Set();
     for (const p of world.points) {
-      if (p.dead) continue;
+      if (p.dead || p.ghost) continue; // ghost points (anchor pegs) are
+      // drawn by drawAnchors already — painting them again here as
+      // orange balls covered their yellow centres
       const shape = state.shapes.get(p.group);
       if (shape && shape.kind === 'box') {
         if (drawnGroups.has(shape.group)) continue;
@@ -346,7 +348,7 @@ export function createRenderer(canvas) {
     ctx.setLineDash([8, 6]);
     ctx.strokeStyle = 'rgba(20,90,160,0.9)';
     ctx.lineWidth = 3;
-    if (pv.kind === 'beam' || pv.kind === 'rope' || pv.kind === 'spring') {
+    if (pv.kind === 'beam' || pv.kind === 'plank' || pv.kind === 'rope' || pv.kind === 'spring') {
       ctx.beginPath(); ctx.moveTo(pv.x1, pv.y1); ctx.lineTo(pv.x2, pv.y2); ctx.stroke();
       ctx.fillStyle = '#145aa0';
       ctx.beginPath(); ctx.arc(pv.x1, pv.y1, 5, 0, Math.PI * 2); ctx.fill();
@@ -360,7 +362,9 @@ export function createRenderer(canvas) {
 
   function drawBanner(state) {
     if (!state.banner) return;
-    const age = (performance.now() - state.banner.at) / 1000;
+    // Age in simulation time, not wall time: a banner set just before
+    // pausing must still be readable when play resumes.
+    const age = state.world.time - state.banner.at;
     if (age > 3.2) { state.banner = null; return; }
     const alpha = age > 2.4 ? 1 - (age - 2.4) / 0.8 : 1;
     ctx.save();

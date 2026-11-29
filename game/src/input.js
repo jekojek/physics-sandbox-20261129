@@ -47,17 +47,35 @@ export function createInput(state, canvas) {
     return best;
   }
 
+  // The declared resource caps (config maxPoints / maxConstraints) are
+  // enforced here, before a whole shape is made: reserve room for the
+  // shape at its worst-case size (both beam ends fresh, every rope
+  // segment new) and refuse cleanly when it would not fit, so a shape
+  // can never be half-created past the cap.
+  function reserve(points, constraints) {
+    const world = state.world;
+    return world.points.length + points <= world.config.maxPoints
+      && world.constraints.length + constraints <= world.config.maxConstraints;
+  }
+  function limitReached() {
+    state.banner = { text: 'Build limit reached — erase something first', at: state.world.time };
+    state.audio.click();
+  }
+
   function placeAt(tool, w) {
     const world = state.world;
     if (tool === 'box') {
+      if (!reserve(4, 6)) { limitReached(); return; }
       const s = spawnBox(world, w.x, w.y, 52, 'wood');
       state.shapes.set(s.group, s);
       state.audio.place();
     } else if (tool === 'ball') {
+      if (!reserve(1, 0)) { limitReached(); return; }
       const s = spawnBall(world, w.x, w.y, 16);
       state.shapes.set(s.group, s);
       state.audio.place();
     } else if (tool === 'wheel') {
+      if (!reserve(1, 0)) { limitReached(); return; }
       const s = spawnWheel(world, w.x, w.y, 22);
       state.shapes.set(s.group, s);
       state.audio.place();
@@ -70,16 +88,21 @@ export function createInput(state, canvas) {
   function finishDrag(tool, from, to) {
     const world = state.world;
     const len = Math.hypot(to.x - from.x, to.y - from.y);
-    if (len < 12) { placeAt(tool === 'plank' ? 'box' : tool, to); return; }
+    // An undersized drag places nothing, for every drag tool alike: a
+    // tiny Plank drag used to drop a wooden crate instead.
+    if (len < 12) return;
     if (tool === 'beam' || tool === 'plank') {
+      if (!reserve(2, 1)) { limitReached(); return; }
       const mat = tool === 'plank' ? 'metal' : 'wood';
       const s = spawnBeam(world, from.x, from.y, to.x, to.y, mat);
       if (!s.degenerate) state.shapes.set(s.group, s);
     } else if (tool === 'rope') {
       const segs = Math.max(4, Math.min(14, Math.round(len / 26)));
+      if (!reserve(segs + 1, segs)) { limitReached(); return; }
       const s = spawnRope(world, from.x, from.y, to.x, to.y, segs);
-      state.shapes.set(s.group, s);
+      if (!s.degenerate) state.shapes.set(s.group, s);
     } else if (tool === 'spring') {
+      if (!reserve(2, 1)) { limitReached(); return; }
       const s = spawnSpring(world, from.x, from.y, to.x, to.y);
       if (!s.degenerate) state.shapes.set(s.group, s);
     }
@@ -123,11 +146,17 @@ export function createInput(state, canvas) {
   canvas.addEventListener('mousemove', (ev) => {
     const w = toWorld(ev);
     mouse.x = w.x; mouse.y = w.y;
+    // If the browser lost the release (alt-tab, a stuck button), the
+    // buttons mask says so: stop erasing, grabbing or dragging instead
+    // of carrying on with a button that is no longer held.
     if (dragStart?.erase) {
+      if (!(ev.buttons & 2)) { dragStart = null; return; }
       const p = nearestPoint(w, 40);
       if (p) eraseGroup(p);
       return;
     }
+    if (dragStart && !(ev.buttons & 1)) { dragStart = null; state.preview = null; }
+    if (grabbed && !(ev.buttons & 1)) grabbed = null;
     if (dragStart && state.preview) {
       state.preview.x2 = w.x; state.preview.y2 = w.y;
     }
@@ -153,6 +182,18 @@ export function createInput(state, canvas) {
     grabbed = null;
   });
 
+  // A lost release must never leave a grab or an erase running: dropping
+  // the window's focus, or the pointer being cancelled, ends every
+  // interaction in progress.
+  function cancelInteraction() {
+    dragStart = null;
+    state.preview = null;
+    grabbed = null;
+  }
+  window.addEventListener('blur', cancelInteraction);
+  window.addEventListener('pointercancel', cancelInteraction);
+  canvas.addEventListener('pointercancel', cancelInteraction);
+
   window.addEventListener('keydown', (ev) => {
     if (ev.target && (ev.target.tagName === 'INPUT' || ev.target.tagName === 'TEXTAREA')) return;
     const tool = TOOLS.find((t) => t.key === ev.key);
@@ -163,9 +204,13 @@ export function createInput(state, canvas) {
   });
 
   function eraseGroup(p) {
+    if (p.permanent) return; // anchor pegs are yard furniture, not a shape
+    // The knockdown target's crates are not erasable: each box is a
+    // 'box' shape, so the guard has to name their groups, not a kind
+    // no shape carries.
+    if (state.targetGroups && state.targetGroups.has(p.group)) return;
     const shape = state.shapes.get(p.group);
     if (shape && shape.kind === 'cart') return; // the cart is not erasable
-    if (shape && shape.kind === 'targetTower') return;
     state.world.removeGroup(p.group);
     state.shapes.delete(p.group);
     state.audio.click();

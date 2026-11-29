@@ -14,7 +14,7 @@ export function createAudio() {
         ctx = null;
       }
     }
-    if (ctx && ctx.state === 'suspended') ctx.resume();
+    if (ctx && ctx.state === 'suspended') ctx.resume().catch(() => {}); // resume can reject outside a gesture; the game plays on regardless
     return ctx;
   }
 

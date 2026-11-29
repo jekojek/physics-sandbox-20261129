@@ -17,6 +17,8 @@ export class Point {
     this.fx = 0; this.fy = 0;      // accumulated external force this step
     this.group = -1;               // body id, for grab/delete of a whole shape
     this.dead = false;
+    this.permanent = false;      // true: an anchor peg — erase and Clear
+                                 // never remove it, whatever its group is
     this.beamCollide = true;       // false for points that must never be
                                    // pushed by beam segments (box corners
                                    // beside a neighbour's edge, cart chassis)
@@ -40,10 +42,26 @@ export class Constraint {
     this.material = material;
     this.rest = restLength ?? Math.hypot(b.x - a.x, b.y - a.y);
     this.strain = 0;               // |len - rest| / rest, updated each solve
+    this.peakStrain = 0;           // largest tensile strain seen this frame;
+                                   // breakage judges this, not the last pass
     this.overFrames = 0;           // consecutive frames past break strain
     this.dead = false;
     this.group = -1;
   }
+}
+
+// A crate corner's role in the world right now: below its own box's
+// centre it is a bottom corner, above it a top corner. A flag frozen at
+// spawn time goes stale the moment a crate rotates or tumbles; the
+// box's current geometry does not. Returns null when the point has no
+// box to read (the caller then falls back to comparing heights).
+export function crateCornerRole(p) {
+  const corners = p.boxCorners;
+  if (!corners || corners.length === 0) return null;
+  let cy = 0;
+  for (const q of corners) cy += q.y;
+  cy /= corners.length;
+  return p.y > cy ? 'bottom' : 'top';
 }
 
 export class World {
@@ -59,6 +77,8 @@ export class World {
     this.paused = false;
     this.onBreak = null;           // (constraint, x, y) => void
     this.onImpact = null;          // (x, y, strength) => void
+    this.onSubstep = null;         // (h) => void, each substep before
+                                   // integration (the cart's drive lives here)
     this.nextGroup = 1;
   }
 
@@ -67,28 +87,41 @@ export class World {
   newGroup() { return this.nextGroup++; }
 
   removeGroup(groupId) {
-    for (const p of this.points) if (p.group === groupId) p.dead = true;
-    for (const c of this.constraints) if (c.group === groupId) c.dead = true;
+    for (const p of this.points) {
+      if (p.group === groupId && !p.permanent) p.dead = true;
+    }
+    // A constraint dies with its group — and so does any constraint that
+    // leans on a point that just died, even if it belongs to another
+    // group: a shared joint's other owner must not keep pulling on a
+    // point that is gone, invisibly holding its end up.
+    for (const c of this.constraints) {
+      if (c.group === groupId || c.a.dead || c.b.dead) c.dead = true;
+    }
     this.compact();
   }
   removePoint(p) {
+    if (p.permanent) return;
     p.dead = true;
     for (const c of this.constraints) if (c.a === p || c.b === p) c.dead = true;
     this.compact();
   }
   compact() {
     this.points = this.points.filter((p) => !p.dead);
-    this.constraints = this.constraints.filter((c) => !c.dead);
+    // Safety net for the same invariant: no live constraint may
+    // reference a dead point, however the point died.
+    this.constraints = this.constraints.filter((c) => !c.dead && !c.a.dead && !c.b.dead);
   }
 
-  explode(x, y) {
+  // h is this substep's duration: the kick is a velocity, so the same
+  // explosion must not hit harder at 30 fps than at 120 fps.
+  explode(x, y, h = 1 / 60) {
     const { radius, impulse, breakRadius } = this.config.bomb;
     for (const p of this.points) {
       const dx = p.x - x, dy = p.y - y;
       const d = Math.hypot(dx, dy);
       if (d < radius && d > 1 && p.invMass > 0) {
         const f = impulse * (1 - d / radius);
-        p.kick((dx / d) * f, (dy / d) * f - f * 0.35, 1 / 60);
+        p.kick((dx / d) * f, (dy / d) * f - f * 0.35, h);
       }
     }
     for (const c of this.constraints) {
@@ -130,6 +163,11 @@ export class World {
     const sub = cfg.substeps;
     const h = dt / sub;
     for (let s = 0; s < sub; s++) this.substep(h);
+    // Breakage is judged once per rendered frame, from the peak strain
+    // the substeps recorded — so "two frames" means two frames, not two
+    // substeps, and a beam stretched by a collision after the last
+    // relaxation pass still counts.
+    this.evaluateBreakage();
     this.time += dt;
     // particles
     for (const pt of this.particles) {
@@ -144,6 +182,9 @@ export class World {
   substep(h) {
     const cfg = this.config;
     const g = cfg.gravity * this.gravityScale;
+    // Per-substep forces (the cart's drive): applied here, before
+    // integration, so they act in every substep of the frame.
+    if (this.onSubstep) this.onSubstep(h);
     // integrate
     for (const p of this.points) {
       if (p.invMass === 0) continue;
@@ -161,25 +202,21 @@ export class World {
       for (const c of this.constraints) this.solveConstraint(c);
     }
     // collisions, once per substep, after the sticks have settled
-    this.collideGround();
+    this.collideGround(h);
     this.collideCircles();
     this.collideBeams();
     this.applyGroundFriction();
-    // breakage: a stick stretched past its material limit for 2 frames snaps
+    // Collisions move points after the sticks were solved, so a beam can
+    // end the substep more stretched than any relaxation pass saw it.
+    // Refresh the peak from the settled geometry before breakage is
+    // judged in step().
     for (const c of this.constraints) {
-      const mat = cfg.materials[c.material] ?? cfg.materials.wood;
-      const lim = mat.breakStrain;
-      if (c.strain > lim) {
-        c.overFrames++;
-        if (c.overFrames >= 2) {
-          c.dead = true;
-          const mx = (c.a.x + c.b.x) / 2, my = (c.a.y + c.b.y) / 2;
-          this.spawnDebris(mx, my, c.material, 6);
-          if (this.onBreak) this.onBreak(c, mx, my);
-        }
-      } else c.overFrames = 0;
+      const dx = c.b.x - c.a.x, dy = c.b.y - c.a.y;
+      const d = Math.hypot(dx, dy) || 0.0001;
+      const tensile = (d - c.rest) / c.rest;
+      if (tensile > c.peakStrain) c.peakStrain = tensile;
+      c.strain = c.material === 'rope' ? Math.max(0, tensile) : Math.abs(tensile);
     }
-    if (this.constraints.some((c) => c.dead)) this.compact();
     // world bounds: keep things inside the yard, floor at the pit bottom
     for (const p of this.points) {
       if (p.x < p.radius) { p.x = p.radius; }
@@ -192,12 +229,45 @@ export class World {
     }
   }
 
+  // Once per rendered frame: a stick stretched past its material limit
+  // for 2 consecutive frames snaps. Judged from peakStrain, then the
+  // peak resets — a beam that only brushed the limit does not carry the
+  // count into the next frame.
+  evaluateBreakage() {
+    let anyDead = false;
+    for (const c of this.constraints) {
+      const mat = this.config.materials[c.material] ?? this.config.materials.wood;
+      const lim = mat.breakStrain;
+      if (c.peakStrain > lim) {
+        c.overFrames++;
+        if (c.overFrames >= 2) {
+          c.dead = true;
+          anyDead = true;
+          const mx = (c.a.x + c.b.x) / 2, my = (c.a.y + c.b.y) / 2;
+          this.spawnDebris(mx, my, c.material, 6);
+          if (this.onBreak) this.onBreak(c, mx, my);
+        }
+      } else c.overFrames = 0;
+      c.peakStrain = 0;
+    }
+    if (anyDead) this.compact();
+  }
+
   solveConstraint(c) {
     const { a, b } = c;
+    if (a.dead || b.dead) return; // never solve against a removed point
     const dx = b.x - a.x, dy = b.y - a.y;
     const d = Math.hypot(dx, dy) || 0.0001;
     const mat = this.config.materials[c.material] ?? this.config.materials.wood;
-    c.strain = Math.abs(d - c.rest) / c.rest;
+    const tensile = (d - c.rest) / c.rest;
+    // Breakage judges the peak stretch of the whole frame, not the last
+    // relaxation pass: a stiff beam can be corrected to ~0 on the final
+    // pass after being badly stretched on the first.
+    if (tensile > c.peakStrain) c.peakStrain = tensile;
+    c.strain = c.material === 'rope' ? Math.max(0, tensile) : Math.abs(tensile);
+    // A rope only pulls, never pushes: a slack link must not shove its
+    // ends apart, or a hanging chain holds itself up like a rod.
+    if (c.material === 'rope' && d <= c.rest) return;
     const diff = (d - c.rest) / d;
     const stiff = mat.stiffness;
     const w = a.invMass + b.invMass;
@@ -209,7 +279,7 @@ export class World {
     b.y -= dy * off * (b.invMass / w);
   }
 
-  collideGround() {
+  collideGround(h) {
     for (const p of this.points) {
       if (p.invMass === 0) continue;
       for (const s of this.config.ground) {
@@ -227,8 +297,11 @@ export class World {
         if ((tc === 0 || tc === 1) && p.y < s.y1 + dy * tc - 1) continue;
         const r = sweptCircleSegment(p, p.radius, s);
         if (r) {
-          // impact speed before the correction, for the thud sound
-          const impact = Math.abs(p.y - p.py);
+          // impact speed before the correction, for the thud sound:
+          // displacement per substep divided by the substep's duration.
+          // (Comparing the raw displacement against a speed threshold
+          // meant ordinary impacts never made a sound.)
+          const impact = Math.abs(p.y - p.py) / h;
           p.x = r.x; p.y = r.y;
           // damp the bounce: keep a third of the vertical speed, nearly
           // all of the horizontal (friction below handles the rest)
@@ -277,15 +350,15 @@ export class World {
         // apart a fraction of a pixel every substep, and with nothing ever
         // pushing them back together the whole tower creeps apart and
         // collapses within seconds.
-        // Crate corners stack vertically, not by repulsion: the pyramid
-        // geometry puts an upper corner exactly on a lower one, and a
-        // push along the line between coincident points has no defined
-        // direction — it fires along numerical noise and shoves the whole
-        // stack sideways. So two crate corners that are mostly above one
-        // another are pushed apart straight up/down (the upper one up, the
-        // lower one down), which is exactly how a crate rests on the crate
-        // below it. Corners side by side (same height) just touch; pushing
-        // them apart horizontally would spread the row.
+        // Crate corners stack vertically, not by repulsion: rows are
+        // staggered half a box, so an upper corner sits 26 px sideways
+        // from the lower corners and rests on the lower box's top edge
+        // (see collideBeams), while two corners that do meet head-on
+        // are pushed apart straight up/down — a push along the line
+        // between coincident points has no defined direction, it fires
+        // along numerical noise and shoves the whole stack sideways.
+        // Corners side by side (same height) just touch; pushing them
+        // apart horizontally would spread the row.
         if (a.crateCorner && b.crateCorner) {
           if (Math.abs(dy) <= Math.abs(dx) || d2 >= 144) continue;
           const d = Math.sqrt(d2);
@@ -298,10 +371,12 @@ export class World {
           // corners coincide, so y alone cannot say which is which — a
           // falling corner is a tenth of a pixel below the one under it
           // and would be pushed down instead of up. A stack is always a
-          // bottom corner on a top corner, so read it off the flags.
+          // bottom corner on a top corner, so read it off the boxes'
+          // current geometry (see crateCornerRole).
+          const ra = crateCornerRole(a), rb = crateCornerRole(b);
           let up, down;
-          if (a.isBottomCorner && b.isTopCorner) { up = a; down = b; }
-          else if (b.isBottomCorner && a.isTopCorner) { up = b; down = a; }
+          if (ra === 'bottom' && rb === 'top') { up = a; down = b; }
+          else if (rb === 'bottom' && ra === 'top') { up = b; down = a; }
           else if (a.y < b.y) { up = a; down = b; }
           else { up = b; down = a; }
           let vu = up.y - up.py;
@@ -374,7 +449,7 @@ export class World {
           // a hair below it, so allow up to the catch radius below the
           // midpoint — the swept test still puts it back on the side it
           // came from (above).
-          if (!(p.isBottomCorner && Math.abs(edx) > 2 * Math.abs(edy) && p.y < midY + 11)) continue;
+          if (!(crateCornerRole(p) === 'bottom' && Math.abs(edx) > 2 * Math.abs(edy) && p.y < midY + 11)) continue;
         }
         // Rolling over a joint: a point whose closest beam point is a
         // constraint endpoint, and which sits above that endpoint, is
@@ -439,10 +514,15 @@ export function collideCircleSegment(cx, cy, r, seg) {
 // Swept version: a point moving faster than its own radius in one substep
 // would tunnel straight through a thin segment (a box corner is radius 1
 // and a stack presses it down hard), because the plain test only catches
-// points already within one radius. Catch anything the point could have
-// crossed this substep, and still rest it exactly one radius out.
+// points already within one radius. Catch anything the point's path
+// actually crossed this substep, and still rest it exactly one radius out.
+//
+// The distance bound below only rejects contacts that are impossible:
+// a point that never came within one radius of the segment is left
+// alone. The old version treated "close enough to have touched" as a
+// confirmed touch and pushed the point back even when its whole path
+// stayed clear of the segment (or when it was moving away from it).
 export function sweptCircleSegment(p, r, seg) {
-  const moved = Math.hypot(p.x - p.px, p.y - p.py);
   const dx = seg.x2 - seg.x1, dy = seg.y2 - seg.y1;
   const len2 = dx * dx + dy * dy || 1;
   const closest = (x, y) => {
@@ -450,26 +530,75 @@ export function sweptCircleSegment(p, r, seg) {
     t = Math.max(0, Math.min(1, t));
     return { x: seg.x1 + dx * t, y: seg.y1 + dy * t };
   };
+  const distTo = (x, y) => {
+    const n = closest(x, y);
+    return Math.hypot(x - n.x, y - n.y);
+  };
+  // Unit vector from the segment to (x, y); "up" when the point sits on
+  // the segment itself and the side is ambiguous (things rest on top).
+  const sideFrom = (x, y) => {
+    const n = closest(x, y);
+    const sx = x - n.x, sy = y - n.y;
+    const sd = Math.hypot(sx, sy);
+    if (sd < 0.001) return { x: 0, y: -1 };
+    return { x: sx / sd, y: sy / sd };
+  };
+  const moved = Math.hypot(p.x - p.px, p.y - p.py);
   const n = closest(p.x, p.y);
-  const ox = p.x - n.x, oy = p.y - n.y;
-  const d = Math.hypot(ox, oy);
+  const d = Math.hypot(p.x - n.x, p.y - n.y);
+  // Broad-phase reject: the point cannot have come closer than its
+  // current distance minus how far it travelled this substep.
   if (d >= r + moved + 1) return null;
-  // Push back to the side the point came from (its previous position):
-  // a point that tunnelled under the ground must come back up, not be
-  // pressed further down to one radius below the segment.
-  const pn = closest(p.px, p.py);
-  let sx = p.px - pn.x, sy = p.py - pn.y;
-  const sd = Math.hypot(sx, sy);
-  if (sd < 0.001) {
-    // The previous position sits on the segment itself (a crate spawned
-    // resting on the ground, or a ball sitting on a beam): the side is
-    // ambiguous, so take it from the velocity — the point came from the
-    // direction opposite to where it is moving. If it is barely moving,
-    // default to up: things rest on top of the ground and of beams.
-    const vx = p.x - p.px, vy = p.y - p.py;
-    const vd = Math.hypot(vx, vy);
-    if (vd < 0.001) { sx = 0; sy = -1; }
-    else { sx = -vx / vd; sy = -vy / vd; }
-  } else { sx /= sd; sy /= sd; }
-  return { x: n.x + sx * r, y: n.y + sy * r };
+  if (d < r) {
+    // Already overlapping: push back to the side the point came from
+    // (its previous position), not along the current normal — the
+    // normal flips the moment the point dips a hair past the line, and
+    // a resting corner pressed 0.1 px into the edge it sits on would be
+    // shoved 11 px through it instead of back above it.
+    const pn = closest(p.px, p.py);
+    let sx = p.px - pn.x, sy = p.py - pn.y;
+    const sd = Math.hypot(sx, sy);
+    if (sd < 0.001) {
+      // The previous position sits on the segment itself (a crate
+      // spawned resting on the ground, or a ball sitting on a beam):
+      // the side is ambiguous, so take it from the velocity — the point
+      // came from the direction opposite to where it is moving. If it
+      // is barely moving, default to up: things rest on top of the
+      // ground and of beams.
+      const vx = p.x - p.px, vy = p.y - p.py;
+      const vd = Math.hypot(vx, vy);
+      if (vd < 0.001) { sx = 0; sy = -1; }
+      else { sx = -vx / vd; sy = -vy / vd; }
+    } else { sx /= sd; sy /= sd; }
+    return { x: n.x + sx * r, y: n.y + sy * r };
+  }
+  // If the previous position was already inside the capsule and the
+  // current one is outside it, the point got out on its own this
+  // substep — separating motion, leave it alone. (If it were still
+  // inside, the overlap branch above would already have caught it.)
+  if (distTo(p.px, p.py) <= r) return null;
+  // Walk the travelled path and find the first moment it comes within
+  // one radius of the segment. A point moving away, or passing beside
+  // the segment, never gets that close and is left alone.
+  const STEPS = 8;
+  let t0 = 0;
+  for (let i = 1; i <= STEPS; i++) {
+    const t = i / STEPS;
+    const x = p.px + (p.x - p.px) * t, y = p.py + (p.y - p.py) * t;
+    if (distTo(x, y) <= r) {
+      // Binary-search the first contact inside [t0, t].
+      let lo = t0, hi = t;
+      for (let k = 0; k < 20; k++) {
+        const m = (lo + hi) / 2;
+        const mx = p.px + (p.x - p.px) * m, my = p.py + (p.y - p.py) * m;
+        if (distTo(mx, my) <= r) hi = m; else lo = m;
+      }
+      const cx = p.px + (p.x - p.px) * hi, cy = p.py + (p.y - p.py) * hi;
+      const cn = closest(cx, cy);
+      const s = sideFrom(cx, cy);
+      return { x: cn.x + s.x * r, y: cn.y + s.y * r };
+    }
+    t0 = t;
+  }
+  return null;
 }

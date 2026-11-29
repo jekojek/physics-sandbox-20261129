@@ -35,7 +35,7 @@ const state = {
   cartTesting: false,
   cartTimer: 0,
   targetTower: null,
-  targetGroup: -1,
+  targetGroups: new Set(), // groups of the knockdown target's crates
   towerHold: 0,
   bombs: [],
   challenges: createChallenges(CONFIG),
@@ -51,10 +51,19 @@ world.onImpact = (x, y, strength) => {
   if (strength > 420) world.spawnDebris(x, y, 'dust', 3);
 };
 
+// The cart's drive runs inside every physics substep, with that
+// substep's own duration — never once per rendered frame after the step,
+// where its force would land in the next frame's first substep only.
+world.onSubstep = (h) => {
+  if (state.cartTesting && state.cart) {
+    state.cart.driveStep(h, CONFIG.cart.driveForce, CONFIG.cart.maxSpeed);
+  }
+};
+
 // ---- the yard's permanent furniture: the knockdown target on the right ----
 function placeTargetTower() {
   state.targetTower = spawnTargetTower(world, 1330, 760);
-  state.targetGroup = state.targetTower.boxes[0].group; // only used to exclude it from the tower challenge's top scan loosely
+  state.targetGroups = new Set(state.targetTower.boxes.map((b) => b.group));
   for (const b of state.targetTower.boxes) state.shapes.set(b.group, b);
 }
 placeTargetTower();
@@ -67,6 +76,8 @@ function placeAnchors() {
   for (const [x, y] of [[620, 770], [612, 700], [980, 770], [988, 700]]) {
     const p = new Point(x, y, 6, 1, true);
     p.ghost = true;
+    p.permanent = true; // erase can never take a peg (and with it, the
+                         // other three that used to share its group)
     world.addPoint(p);
     state.anchors.push(p);
   }
@@ -129,6 +140,10 @@ function wireButtons() {
   document.querySelectorAll('.wind-btn').forEach((btn) => {
     btn.addEventListener('click', () => {
       state.wind = Number(btn.dataset.wind);
+      // The buttons used to update only state.wind while the engine
+      // reads world.wind, so wind never moved anything. One value,
+      // written to the world at the same time.
+      world.wind = state.wind;
       document.querySelectorAll('.wind-btn').forEach((b) => b.classList.toggle('active', b === btn));
     });
   });
@@ -151,7 +166,7 @@ state.cycleGravity = () => {
   const m = modes[state.gravityMode];
   world.gravityScale = m.scale;
   document.getElementById('btn-gravity').textContent = '🌍 ' + m.label;
-  state.banner = { text: m.label, at: performance.now() };
+  state.banner = { text: m.label, at: world.time };
   audio.click();
 };
 
@@ -167,7 +182,14 @@ state.clearPlayerBuilds = () => {
   }
   if (state.cart) { world.removeGroup(state.cart.group); state.shapes.delete(state.cart.group); state.cart = null; }
   state.cartTesting = false;
+  state.cartTimer = 0;
   state.bombs = [];
+  // Progress is part of the run being cleared: a bridge bar left over
+  // from a cart that no longer exists, or a tower hold from a tower
+  // that was just erased, would otherwise greet the next attempt.
+  // Finished challenges stay finished — only unfinished progress resets.
+  state.towerHold = 0;
+  for (const c of state.challenges.list) if (!c.done) c.progress = 0;
   audio.click();
 };
 
@@ -190,9 +212,9 @@ function updateBombs(dt) {
   const due = state.bombs.filter((b) => b.t <= 0);
   state.bombs = state.bombs.filter((b) => b.t > 0);
   for (const b of due) {
-    world.explode(b.x, b.y);
+    world.explode(b.x, b.y, dt / CONFIG.substeps);
     audio.boom();
-    state.banner = { text: '💥 BOOM!', at: performance.now() };
+    state.banner = { text: '💥 BOOM!', at: world.time };
   }
 }
 
@@ -228,20 +250,26 @@ function frame(now) {
     // drive the cart while it is testing
     if (state.cartTesting && state.cart) {
       state.cartTimer += dt;
-      state.cart.drive(world, dt, CONFIG.cart.driveForce, CONFIG.cart.maxSpeed);
-      const c = state.cart.centre();
-      if (c.y > 850 || state.cartTimer > 14) {
+      // Parked in the pit: both wheels over the pit span and down on its
+      // floor (wheel centres ~860 there, vs ~740 rolling on a yard).
+      // The old check on the chassis centre (y > 850) never fired — a
+      // cart resting on the pit floor sits at centre y ≈ 826.
+      const inPit = state.cart.wheels.every((w) => w.x > CONFIG.pit.x1 && w.x < CONFIG.pit.x2 && w.y > CONFIG.pit.floorY - 40);
+      if (inPit || state.cartTimer > 14) {
         // fell in the pit or ran out of time: park it, player can retest
         state.cartTesting = false;
       }
     }
     challengeTick += dt;
     if (challengeTick > 0.25) {
+      // Pass the time that actually elapsed, not a fixed 0.25: the tick
+      // overshoots, and the tower hold was undercounting every sample.
+      const elapsed = challengeTick;
       challengeTick = 0;
-      const won = updateChallenges(state.challenges, state, 0.25);
+      const won = updateChallenges(state.challenges, state, elapsed);
       for (const id of won) {
         const c = state.challenges.byId(id);
-        state.banner = { text: `★ ${c.title} — complete! +3 stars`, at: performance.now() };
+        state.banner = { text: `★ ${c.title} — complete! +3 stars`, at: world.time };
         audio.win();
       }
       renderChallenges();
