@@ -238,14 +238,35 @@ function drawBombs(ctx) {
 }
 
 // ---- game loop ----
+// Physics runs on a FIXED timestep. The verlet solver's implicit velocity
+// is one substep's displacement, so a substep of 16.6 ms and one of
+// 16.8 ms mean different velocities for the same motion — and real frame
+// times jitter by that much every frame. The knockdown tower, a stack
+// resting on 11 px contact snaps, amplifies the jitter until a crate
+// walks off: measured in Node, ±0.5% frame jitter self-collapses the
+// tower 4 times in 10 runs, ±0.1% still 2 in 10, while exact 1/60 s
+// steps never collapse. The accumulator below steps the world in exact
+// 1/60 s quanta, so the browser follows the same trajectory the fixed-dt
+// harness verified; wall-clock timers (bombs, cart timer, challenge
+// ticks) still use real elapsed time. At most 3 steps per frame, and a
+// long hitch drops its backlog instead of queuing a catch-up spiral.
+const STEP = 1 / 60;
+let acc = 0;
 let last = performance.now();
 let challengeTick = 0;
 
 function frame(now) {
-  const dt = Math.min(1 / 30, Math.max(0.001, (now - last) / 1000));
+  const dt = Math.min(0.1, Math.max(0.001, (now - last) / 1000));
   last = now;
   if (!state.paused) {
-    world.step(dt);
+    acc += dt;
+    let n = 0;
+    while (acc >= STEP && n < 3) {
+      world.step(STEP);
+      acc -= STEP;
+      n++;
+    }
+    if (n === 3) acc = 0;
     updateBombs(dt);
     // drive the cart while it is testing
     if (state.cartTesting && state.cart) {

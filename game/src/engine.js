@@ -468,7 +468,11 @@ export class World {
         if (!c.isCrateEdge && (stc === 0 || stc === 1) && p.y < c.a.y + sdy * stc - 1) continue;
         const r = sweptCircleSegment(p, p.radius + beamRadius, {
           x1: c.a.x, y1: c.a.y, x2: c.b.x, y2: c.b.y,
-        });
+        }, c.isCrateEdge && p.crateCorner); // sticky only for a crate
+        // corner resting on a crate edge: that contact is the stack's
+        // support and needs the hold (see sweptCircleSegment). Balls,
+        // wheels and beams keep the new swept test, so a point passing
+        // beside a segment is still left alone.
         if (r) {
           // Kill the velocity into the beam (see collideCircles): a ball
           // that keeps its downward speed tunnels straight through a deck,
@@ -522,7 +526,7 @@ export function collideCircleSegment(cx, cy, r, seg) {
 // alone. The old version treated "close enough to have touched" as a
 // confirmed touch and pushed the point back even when its whole path
 // stayed clear of the segment (or when it was moving away from it).
-export function sweptCircleSegment(p, r, seg) {
+export function sweptCircleSegment(p, r, seg, sticky = false) {
   const dx = seg.x2 - seg.x1, dy = seg.y2 - seg.y1;
   const len2 = dx * dx + dy * dy || 1;
   const closest = (x, y) => {
@@ -543,34 +547,57 @@ export function sweptCircleSegment(p, r, seg) {
     if (sd < 0.001) return { x: 0, y: -1 };
     return { x: sx / sd, y: sy / sd };
   };
+  // The side the point came from (its previous position): the current
+  // normal flips the moment the point dips a hair past the line, so the
+  // previous position is the honest side. When the previous position
+  // sits on the segment itself, take the side from the velocity — the
+  // point came from the direction opposite to where it is moving — and
+  // when it is barely moving, default to up: things rest on top of the
+  // ground and of beams.
+  const prevSide = () => {
+    const pn = closest(p.px, p.py);
+    let sx = p.px - pn.x, sy = p.py - pn.y;
+    const sd = Math.hypot(sx, sy);
+    if (sd < 0.001) {
+      const vx = p.x - p.px, vy = p.y - p.py;
+      const vd = Math.hypot(vx, vy);
+      if (vd < 0.001) return { x: 0, y: -1 };
+      return { x: -vx / vd, y: -vy / vd };
+    }
+    return { x: sx / sd, y: sy / sd };
+  };
   const moved = Math.hypot(p.x - p.px, p.y - p.py);
   const n = closest(p.x, p.y);
   const d = Math.hypot(p.x - n.x, p.y - n.y);
   // Broad-phase reject: the point cannot have come closer than its
   // current distance minus how far it travelled this substep.
   if (d >= r + moved + 1) return null;
+  // Sticky contact (crate corners resting on crate edges only — see
+  // collideBeams): any point within one substep's travel of the capsule
+  // is held at exactly one radius out on the side it came from, the old
+  // rule. A stack's corners jitter around the capsule every substep —
+  // the solver and gravity move them a hair past it and back — and only
+  // a hold that does not care which side of the capsule the previous
+  // position was on keeps the stack at its rest height. Without it the
+  // corner is abandoned the moment it drifts past the capsule, falls
+  // back in, and gets snapped a whole radius on the next pass: that
+  // limit-cycle bounce pumped the knockdown tower apart in the browser
+  // (top crate off the pyramid and into the pit within ~5 s), while the
+  // old rule holds it steady for 15 s. Every other pair keeps the new
+  // behaviour below, so a point passing beside a segment is still left
+  // alone.
+  if (sticky) {
+    const s = prevSide();
+    return { x: n.x + s.x * r, y: n.y + s.y * r };
+  }
   if (d < r) {
     // Already overlapping: push back to the side the point came from
     // (its previous position), not along the current normal — the
     // normal flips the moment the point dips a hair past the line, and
     // a resting corner pressed 0.1 px into the edge it sits on would be
     // shoved 11 px through it instead of back above it.
-    const pn = closest(p.px, p.py);
-    let sx = p.px - pn.x, sy = p.py - pn.y;
-    const sd = Math.hypot(sx, sy);
-    if (sd < 0.001) {
-      // The previous position sits on the segment itself (a crate
-      // spawned resting on the ground, or a ball sitting on a beam):
-      // the side is ambiguous, so take it from the velocity — the point
-      // came from the direction opposite to where it is moving. If it
-      // is barely moving, default to up: things rest on top of the
-      // ground and of beams.
-      const vx = p.x - p.px, vy = p.y - p.py;
-      const vd = Math.hypot(vx, vy);
-      if (vd < 0.001) { sx = 0; sy = -1; }
-      else { sx = -vx / vd; sy = -vy / vd; }
-    } else { sx /= sd; sy /= sd; }
-    return { x: n.x + sx * r, y: n.y + sy * r };
+    const s = prevSide();
+    return { x: n.x + s.x * r, y: n.y + s.y * r };
   }
   // If the previous position was already inside the capsule and the
   // current one is outside it, the point got out on its own this
